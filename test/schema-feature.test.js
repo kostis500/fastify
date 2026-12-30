@@ -2559,3 +2559,53 @@ test('setSchemaController: serializerOptions is used by reply.serializeInput', a
 
   t.assert.strictEqual((await fastify.inject('/')).payload, '5')
 })
+
+test('The compilers are built once per context when shared schemas are added', async t => {
+  t.plan(5)
+  const built = { validator: [], serializer: [] }
+  const fastify = Fastify({
+    schemaController: {
+      compilersFactory: {
+        buildValidator: externalSchemas => {
+          built.validator.push(Object.keys(externalSchemas))
+          return () => () => true
+        },
+        buildSerializer: externalSchemas => {
+          built.serializer.push(Object.keys(externalSchemas))
+          return () => data => JSON.stringify(data)
+        }
+      }
+    }
+  })
+
+  function addRoutes (instance) {
+    for (const url of ['/a', '/b', '/c']) {
+      instance.post(url, {
+        schema: {
+          body: { $ref: 'root#' },
+          response: { 200: { $ref: 'root#' } }
+        }
+      }, async () => ({ ok: true }))
+    }
+  }
+
+  fastify.addSchema({ $id: 'root', type: 'object' })
+  addRoutes(fastify)
+
+  fastify.register(async child => {
+    child.addSchema({ $id: 'child', type: 'object' })
+    addRoutes(child)
+  }, { prefix: '/child' })
+
+  await fastify.ready()
+
+  // one build for the root context and one for the child, which adds a schema
+  const expected = [['root'], ['root', 'child']]
+  t.assert.deepStrictEqual(built.validator, expected)
+  t.assert.deepStrictEqual(built.serializer, expected)
+
+  for (const url of ['/a', '/c', '/child/c']) {
+    const res = await fastify.inject({ method: 'POST', url, payload: {} })
+    t.assert.deepStrictEqual(res.json(), { ok: true })
+  }
+})
